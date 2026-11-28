@@ -1,5 +1,6 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
-import type { ExtensionAPI, ExtensionContext, SessionShutdownEvent, SessionStartEvent } from "@earendil-works/pi-coding-agent";
+import type { ExtensionEvent, ExtensionContext } from "@earendil-works/pi-coding-agent";
+import type { Text } from "@earendil-works/pi-tui";
 
 const spawnMock = vi.fn();
 vi.mock("node:child_process", () => ({ spawn: spawnMock }));
@@ -7,9 +8,9 @@ vi.mock("node:child_process", () => ({ spawn: spawnMock }));
 import { createTeamExtension, readLatestSnapshot, restoreNote } from "../src/index.ts";
 import { TeamMateProcess } from "../src/process.ts";
 import { CT_TEAM_REGISTRY } from "../src/types.ts";
-import { FakeClient, mockContext, mockPi } from "./fakes.ts";
+import { deferred, FakeClient, mockContext, mockIdleContext, mockPi, notifyMessages } from "./fakes.ts";
 
-type Handler = (event: SessionStartEvent | SessionShutdownEvent, ctx: ExtensionContext) => Promise<void> | void;
+type Handler = (event: ExtensionEvent | { type: "agent_settled"; aborted?: boolean }, ctx: ExtensionContext) => Promise<void> | void;
 
 function handlerFor(calls: ReturnType<typeof mockPi>["calls"], event: string): Handler {
 	const found = calls.events.find(([name]) => name === event);
@@ -20,6 +21,7 @@ function handlerFor(calls: ReturnType<typeof mockPi>["calls"], event: string): H
 afterEach(() => {
 	delete process.env.PI_TEAMMATE;
 	vi.clearAllMocks();
+	vi.useRealTimers();
 });
 
 describe("factory smoke test", () => {
@@ -42,11 +44,17 @@ describe("factory smoke test", () => {
 		expect(Object.keys((spawn?.parameters as { properties?: Record<string, unknown> }).properties ?? {})).toEqual(
 			expect.arrayContaining(["extensions"]),
 		);
+		expect(spawn?.promptGuidelines?.[2]).toBe(
+			"A team-notify message starts your next turn when one or more teammates report. Then call team_result for each teammate it names.",
+		);
 		expect(calls.renderers.map(([customType]) => customType)).toEqual(["team-notify"]);
 		expect(calls.events.map(([event]) => event)).toEqual([
 			"session_start",
 			"agent_start",
 			"agent_settled",
+			"session_compact",
+			"session_compact_failed",
+			"session_tree",
 			"session_shutdown",
 		]);
 	});
@@ -104,6 +112,124 @@ describe("session lifecycle", () => {
 		entries.push({ type: "custom", customType: CT_TEAM_REGISTRY, data: { teammates: [] } });
 		await handlerFor(calls, "session_start")({ type: "session_start", reason: "startup" }, ctx);
 		expect(ext.registry.size).toBe(0);
+	});
+});
+
+describe("notification lifecycle", () => {
+	async function setup() {
+		vi.useFakeTimers();
+		const { pi, calls } = mockPi();
+		const ext = createTeamExtension(pi);
+		const { ctx, state } = mockIdleContext();
+		const emit = (event: Parameters<Handler>[0]) => handlerFor(calls, event.type)(event, ctx);
+		await emit({ type: "session_start", reason: "startup" });
+		function complete(name = "alpha", client?: FakeClient) {
+			const mate = new TeamMateProcess({ name, task: "t", state: "idle", client });
+			ext.registry.add(mate);
+			ext.notify.deliver(mate);
+		}
+		return { calls, ext, state, emit, complete };
+	}
+
+	it.each([true, false, undefined])("schedules a deferred flush on settlement (aborted: %s)", async (aborted) => {
+		const h = await setup();
+		await h.emit({ type: "agent_start" });
+		h.complete();
+		vi.advanceTimersByTime(0);
+		expect(notifyMessages(h.calls)).toEqual([]);
+		await h.emit(aborted === undefined ? { type: "agent_settled" } : { type: "agent_settled", aborted });
+		expect(notifyMessages(h.calls)).toEqual([]);
+		vi.advanceTimersByTime(0);
+		expect(notifyMessages(h.calls)).toHaveLength(1);
+	});
+
+	it("cancels the poller and both outbox timers synchronously on teardown after abort", async () => {
+		const h = await setup();
+		const client = new FakeClient();
+		const stats = deferred<unknown>();
+		client.statsResponse = stats.promise;
+		await h.emit({ type: "agent_start" });
+		h.complete("alpha", client);
+		h.ext.poller.ensureRunning();
+		vi.advanceTimersByTime(0);
+		await h.emit({ type: "agent_settled", aborted: true });
+		expect(vi.getTimerCount()).toBe(3);
+		const shutdown = h.emit({ type: "session_shutdown", reason: "new" });
+		try {
+			expect(h.ext.notify.pendingCount).toBe(0);
+			vi.advanceTimersByTime(1_000);
+			expect(notifyMessages(h.calls)).toEqual([]);
+		} finally {
+			stats.resolve({});
+			await shutdown;
+		}
+		expect(vi.getTimerCount()).toBe(0);
+	});
+
+	it.each(["session_compact", "session_compact_failed"] as const)("rechecks after manual but not threshold or overflow %s", async (type) => {
+		const h = await setup();
+		await h.emit({ type: "agent_start" });
+		h.complete();
+		vi.advanceTimersByTime(0);
+		await h.emit({ type: "agent_settled", aborted: true });
+		h.state.idle = false;
+		vi.advanceTimersByTime(0);
+		expect(notifyMessages(h.calls)).toEqual([]);
+		h.state.idle = true;
+		function compact(reason: "threshold" | "overflow" | "manual") {
+			const common = { reason, fromExtension: false, willRetry: false };
+			return h.emit(type === "session_compact_failed" ? { ...common, type, aborted: true } : {
+				...common, type, compactionEntry: {
+					type: "compaction", id: "compact", parentId: "prev", timestamp: "", summary: "summary", firstKeptEntryId: "prev", tokensBefore: 1,
+				},
+			});
+		}
+		await compact("threshold");
+		await compact("overflow");
+		vi.advanceTimersByTime(0);
+		expect(notifyMessages(h.calls)).toEqual([]);
+		await compact("manual");
+		expect(notifyMessages(h.calls)).toEqual([]);
+		vi.advanceTimersByTime(0);
+		expect(notifyMessages(h.calls)).toHaveLength(1);
+	});
+
+	it("combines two completions in order after a tree recheck", async () => {
+		const h = await setup();
+		h.state.idle = false;
+		h.complete("beta");
+		h.complete("alpha");
+		vi.advanceTimersByTime(0);
+		expect(notifyMessages(h.calls)).toEqual([]);
+		h.state.idle = true;
+		await h.emit({ type: "session_tree", newLeafId: "new", oldLeafId: "old" });
+		expect(notifyMessages(h.calls)).toEqual([]);
+		vi.advanceTimersByTime(0);
+		expect(notifyMessages(h.calls)).toEqual([[
+			expect.objectContaining({
+				content: expect.stringContaining("2 teammates finished their tasks"),
+				details: expect.objectContaining({ items: [expect.objectContaining({ teammate: "beta" }), expect.objectContaining({ teammate: "alpha" })] }),
+			}), { triggerTurn: true, deliverAs: "followUp" },
+		]]);
+	});
+
+	it("renders legacy and combined notification details", () => {
+		const { pi, calls } = mockPi();
+		createTeamExtension(pi);
+		const renderer = calls.renderers.find(([type]) => type === "team-notify")?.[1] as (
+			message: { details: unknown }, options: unknown, theme: { fg(color: string, text: string): string },
+		) => Text;
+		function render(details: unknown) {
+			return renderer({ details }, {}, { fg: (color, text) => `<${color}>${text}</${color}>` }).render(100)
+				.map((line) => line.trimEnd());
+		}
+		expect(render({ teammate: "alpha", status: "failure", summaryPreview: "one\n two" }))
+			.toEqual(["🔔 team <accent>alpha</accent> <error>(failure)</error><dim> one two</dim>"]);
+		expect(render({ items: [{ teammate: "alpha" }, { teammate: "beta", status: "blocked" }] })).toEqual([
+			"🔔 team <accent>2 teammates</accent> finished",
+			"  <accent>alpha</accent>",
+			"  <accent>beta</accent> <warning>(blocked)</warning>",
+		]);
 	});
 });
 

@@ -6,7 +6,7 @@
 import type { ExtensionAPI, ExtensionContext, RpcClientOptions } from "@earendil-works/pi-coding-agent";
 import type { AssistantMessage } from "@earendil-works/pi-ai";
 import { vi } from "vitest";
-import type { PromptDisposition, QueuedInputDisposition, RpcClientLike, TeamMateEvent } from "../src/types.ts";
+import { CT_TEAM_NOTIFY, type PromptDisposition, type QueuedInputDisposition, type RpcClientLike, type TeamMateEvent } from "../src/types.ts";
 
 export function deferred<T>() {
 	let resolve!: (value: T | PromiseLike<T>) => void;
@@ -118,7 +118,13 @@ export class FakeClient implements RpcClientLike {
 export interface MockPi {
 	pi: ExtensionAPI;
 	calls: {
-		tools: Array<{ name: string; namespace?: { name: string }; executionMode?: string; parameters?: unknown }>;
+		tools: Array<{
+			name: string;
+			namespace?: { name: string };
+			executionMode?: string;
+			parameters?: unknown;
+			promptGuidelines?: readonly string[];
+		}>;
 		renderers: Array<[string, unknown]>;
 		events: Array<[string, unknown]>;
 		messages: unknown[][];
@@ -175,6 +181,15 @@ export function mockContext(overrides: Record<string, unknown> = {}): MockContex
 		...overrides,
 	} as unknown as ExtensionContext;
 	return { ctx, statuses, notifications, entries };
+}
+
+export function mockIdleContext(initial = true, overrides: Record<string, unknown> = {}) {
+	const state = { idle: initial };
+	return { ...mockContext({ isIdle: () => state.idle, ...overrides }), state };
+}
+
+export function notifyMessages(calls: MockPi["calls"]) {
+	return calls.messages.filter(([message]) => (message as { customType?: string } | undefined)?.customType === CT_TEAM_NOTIFY);
 }
 
 /** A createClient factory that serves a known FakeClient. */

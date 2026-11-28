@@ -6,7 +6,7 @@ Only the main agent interacts with a teammate. The human user does not interact 
 
 ## Requirements
 
-- Pi 1.0.0 or later.
+- Pi 1.0.0 or later. The notification integration tests use Pi 1.0.0. The notification API and lifecycle behavior were also checked in the Pi 1.7.0 distribution source.
 - Node.js. The test suite uses Node.js 26.
 
 ## Install
@@ -57,14 +57,16 @@ The `extensions` parameter of `team_spawn` loads extra extensions in one child. 
 
 The extension uses the notify-and-pull mode.
 
-1. The teammate calls `report_result` at the end of a task.
-2. A short notification enters the parent conversation.
-3. The parent pulls the full deliverable with `team_result`.
-
-A teammate that does not call `report_result` still sends a notification. The deliverable then holds the last assistant text.
+1. The teammate calls `report_result` at the end of a task. If it does not call `report_result`, the extension uses the last assistant text as the result.
+2. The extension stores the result. In TUI mode, it shows a short message immediately. If the parent is busy, the extension waits before it notifies the parent agent.
+3. When the parent is idle, one notification starts a turn. No user input is necessary. If two or more results are pending, the notification lists all finished teammates in completion order.
+4. The parent calls `team_result` for each teammate in the notification. The notification does not contain the full deliverable.
 
 ## Behavior notes
 
+- If the parent reads a result before the notification, the extension does not send that notification. The parent can read the same result again.
+- If the parent stops a teammate or gives it a new task, the old pending notification does not apply. Stopping all teammates removes all their pending notifications.
+- After Esc, a pending notification can start a turn when the parent is idle. Manual `/compact` and `/tree` can delay the notification. If the session ends or changes, the extension discards pending notifications. Stored results can still be available after a restore.
 - An idle teammate continues to run until `team_stop` or the session end. Pi can make background cache-warming requests, depending on its settings.
 - The status line shows `🤖 2 running · 1 idle · $0.138`. The failed segment appears only when the count is larger than zero.
 - A teammate does not continue to run after a parent stop or a parent failure. This is a v1 restriction.
@@ -93,9 +95,11 @@ npm run typecheck # tsc --noEmit
 1. Start a slow task. The status line shows `🤖 1 running · $0.000`. Completed responses update the cost.
 2. Call `team_status` during the task. It shows the current tool.
 3. Steer during the task. The teammate processes the message.
-4. Let the teammate report. The notification arrives while the parent is idle.
-5. Pull the deliverable with `team_result`.
-6. Give a new task to the idle teammate. The teammate keeps its context.
-7. Stop all teammates. A positive total remains as a cost-only line; an exactly zero total clears the line.
-8. Reload or resume the parent session. The recorded cost remains available.
-9. Stop the parent. No orphan processes remain.
+4. Let a teammate report while the parent is idle. Verify that one notification starts a turn without user input. Pull the deliverable with `team_result`.
+5. Let two teammates report while the parent is busy. Verify that no notification enters the conversation during that turn. When the turn ends, verify that one notification lists both teammates. Send a new prompt. Verify that no old notification appears again.
+6. Press Esc while the parent is busy and a completion is pending. Verify that Esc finishes before the notification starts a turn. Repeat and run `/compact` or `/tree` immediately. Verify that the command finishes before the notification arrives.
+7. Pull a result while the parent is busy and before its notification. Verify that it does not start a notification turn when the parent becomes idle. Read the result again and compare it with the first read.
+8. Give a new task to an idle teammate. The teammate keeps its context.
+9. Stop all teammates. A positive total remains as a cost-only line. A zero total clears the line.
+10. Reload or resume the parent session. The recorded cost remains available. A notification pending in the old runtime does not start a turn.
+11. Stop the parent. No orphan processes remain.

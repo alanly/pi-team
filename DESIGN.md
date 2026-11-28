@@ -1,6 +1,6 @@
 # Technical design: pi-team
 
-**Status:** Implemented. Version 0.2.0 adds cumulative teammate cost accounting.
+**Status:** Implemented. Version 0.2.1 adds a notification outbox. Version 0.2.0 added cumulative teammate cost accounting.
 **Target:** Pi 1.0.0 (`@earendil-works/pi-coding-agent`).
 **Repository:** `~/src/github.com/alanly/pi-team`
 
@@ -36,7 +36,9 @@ A status line shows teammate counts and cumulative Pi-reported child cost in USD
 | turn | one complete model exchange. The turn starts with an input and ends after the final model output. |
 | disposition | the response of the child to a prompt, steer, or followUp command. prompt returns "started", "queued", or "handled". steer and followUp return "queued" or "handled". |
 | status line | a text line at the bottom of the TUI. Pi shows the status lines that extensions set. |
-| notify-and-pull | the delivery mode of this extension. A short notification enters the parent conversation. The parent reads the full deliverable later with a tool. |
+| notify-and-pull | the delivery mode of this extension. A short notification starts a parent turn. The parent reads each full deliverable with `team_result`. |
+| notification outbox | a list of pending task completions in memory. The extension sends them in one message when the parent is idle. |
+| dispatch guard | a check that prevents a second notification while Pi starts the turn for the first notification. |
 | health probe | a periodic `getState()` request that checks that a teammate is alive |
 | registry | the in-memory map of teammates that the extension keeps |
 | stuck | a teammate is alive but does not make progress |
@@ -56,14 +58,14 @@ A status line shows teammate counts and cumulative Pi-reported child cost in USD
 | Only the main agent shall interact with the sub-agents. | No teammate interface for the human user exists in v1. All teammate data flows through parent tools. Children run in RPC mode without a user interface. The autonomy instruction tells the model this. (§5.3) |
 | The main agent shall start a sub-agent with an arbitrarily defined task. | The `team_spawn` tool takes the task text and an optional persona. No profile files exist. (§5, §8.1) |
 | The main agent shall monitor the progress of each sub-agent asynchronously. The main agent shall inspect the progress at any point. | The extension buffers the live RPC event stream for each teammate. The `team_status` tool gives a snapshot. (§6, §8.2) |
-| A sub-agent shall communicate its deliverable back to the main agent via an event. | The `report_result` tool in the child reports the deliverable. The parent captures the tool arguments from the RPC event stream. A notification enters the parent conversation. The parent pulls the full deliverable with `team_result`. (§4, §7) |
+| A sub-agent shall communicate its deliverable back to the main agent via an event. | The `report_result` tool in the child reports the deliverable. The parent captures the tool arguments from the RPC event stream. The extension holds completions in the outbox while the parent is busy. When the parent is idle, one notification starts a turn. The parent pulls each full deliverable with `team_result`. (§4, §7) |
 | The main agent shall stop a sub-agent at any time. The main agent shall give additional tasks to an idle sub-agent. | Teammates are long-lived. After a task, a teammate becomes idle and stays alive. `team_stop` stops it. `team_steer` gives a new task. (§3, §8.4, §8.5) |
 | The main agent shall steer a sub-agent whenever necessary. | The `team_steer` tool supports interrupt mode and queue mode. (§8.4) |
 | A status line shall show teammate counts and total child cost, including stopped teammates. The line shall start with the 🤖 emoji. | The extension calls `ctx.ui.setStatus("pi-team", text)`. It passes undefined only when no teammates and no positive recorded cost remain. Failed counts appear only when larger than zero. (§9) |
 
 ### 1.2 Confirmed user decisions (October 2026)
 
-1. **Result delivery: notify and pull.** A short notification enters the parent conversation when a teammate completes a task. The parent pulls the full deliverable with `team_result` when it needs the data. If the parent is not busy, the notification starts a new parent turn.
+1. **Result delivery: notify and pull.** The extension records each completion immediately. It sends one notification for the pending completions when the parent is idle. The notification starts a parent turn without user input. The parent calls `team_result` for each result it needs.
 
 2. **Teammate definition: task and optional persona, all inline.** No profile files exist. Each spawn call contains the task and optional name, system prompt, tools, and model.
 
@@ -167,7 +169,7 @@ The `onEvent` listener of the teammate processes the RPC event stream:
 - `tool_execution_*` and `message_end`: the extension appends each event to the ring buffer (10 items).
 - `queue_update`: the extension tracks the count of pending steer and follow-up inputs. A queue that is not empty keeps the teammate in running state. A teammate has an empty queue before the first `queue_update` event arrives.
 - `agent_end`: the turn ended. The event carries `willRetry`. With `willRetry: true`, a retry follows and the state stays running. The extension counts turns with this event.
-- `agent_settled`: the child has no active run, no retry, and no queued continuation. The extension checks the last `queue_update` (both arrays empty) and the deliverable. If the extension captured a report_result, the state changes to idle and the completion sequence starts (§7). If no report_result was captured, the fallback deliverable is `client.getLastAssistantText()` with `reported: false`. The parent receives a notification in both cases.
+- `agent_settled`: the child has no active run, no retry, and no queued continuation. The extension checks the last `queue_update` (both arrays empty) and the deliverable. If the extension captured a report_result, the state changes to idle and the completion sequence starts (§7). If no report_result was captured, the fallback deliverable is `client.getLastAssistantText()` with `reported: false`. In both cases, the extension adds the completion to the notification outbox.
 
 The listener ignores events from a teammate in the failed state. Reason: a failed teammate has no valid transition. The extension stops the child when a probe sets the state to failed (§6.3).
 
@@ -278,30 +280,29 @@ The registry retains removed costs separately from current entries. Its total is
 
 ## 7. Task completion (notify and pull)
 
-The extension sends exactly one notification per completed task. A flag on the task record prevents duplicates. The extension resets the flag when a new task starts.
+### 7.1 Record and queue the completion
 
-1. The registry stores the deliverable. The teammate state changes to idle. The status line refreshes.
-2. The extension appends a completion record to the session with `pi.appendEntry("pi-team-result", ...)`. The LLM does not see this entry. Other extensions and tools can read it.
-3. The extension sends a notification into the parent conversation:
+1. The teammate stores the deliverable and becomes idle. The status line updates.
+2. The extension sets a flag on the teammate to prevent duplicate completions for the same task. It appends a `pi-team-result` custom entry with the teammate name, task, deliverable, and completion time. The LLM does not see this entry.
+3. The extension puts a copy of the name, optional report status, summary preview, and completion time in the outbox. A new completion replaces an older one for the same name. In TUI mode, the extension shows a short message immediately. If the entry write or TUI message fails, the outbox can still send the notification.
 
-```ts
-pi.sendMessage({
-  customType: "team-notify",
-  display: true,
-  content: `🔔 team: "${name}" finished its task (${status}). Use team_result to pull the deliverable.`,
-  details: { teammate: name, status, summaryPreview, deliveredAt },
-}, {
-  triggerTurn: !parentBusy,                  // start a parent turn when the parent is idle
-  deliverAs: parentBusy ? "nextTurn" : "followUp",
-});
-```
+### 7.2 Wait for the parent to become idle
 
-   The factory tracks parent activity. It subscribes to the parent `agent_start` and `agent_settled` events. The parent is busy from `agent_start` to `agent_settled`. Reason: the parent `agent_end` event carries no retry data. A retry window sits between `agent_end` and the next `agent_start`. `agent_settled` fires only when the parent has no active run, no retry, and no queued continuation. If the parent is not busy, the notification starts a new parent turn. If the parent is busy, the message waits for the next turn.
+The extension tracks parent activity from `agent_start` to `agent_settled`. It does not use `agent_end`. A retry or a continuation can follow `agent_end`. The extension also checks `ctx.isIdle()` to detect manual compaction and tree navigation. If this method is not available, the extension uses the activity flag alone. If no context is available, the extension waits.
 
-4. `pi.registerMessageRenderer("team-notify", ...)` renders the notification in a compact display format.
-5. `ctx.ui.notify` shows a short message in the terminal. This works in TUI mode only.
+The extension schedules a zero-delay timer on completion and after parent settlement, including after Esc. Session start, manual compaction success or failure, and completed tree navigation also schedule a check. One timer serves all requests before it runs. The timer lets Pi finish the current operation before the extension checks again. It also gives Pi time to start a command such as `/compact` after an abort. If the parent is not idle, a one-second interval checks again. This interval also covers cancelled tree navigation, which has no `session_tree` event. The timers do not keep the parent process alive.
 
-The parent then decides: it pulls the result with `team_result`, it gives a new task with `team_steer`, or it stops the teammate with `team_stop`. The extension never writes the full deliverable into the parent conversation automatically. This follows the notify-and-pull decision.
+### 7.3 Send one notification
+
+Before a send, the extension removes completions for tasks that changed or for teammates that stopped or were replaced. It keeps a completed result if the same teammate later fails and still has that result. A successful result pull also removes the matching pending completion (§8.3).
+
+The extension sends the remaining completions in one `team-notify` message, in completion order. It calls `pi.sendMessage` with `display: true`, `triggerTurn: true`, and `deliverAs: "followUp"`. It does not use `nextTurn`. No user input is necessary to start the turn.
+
+The dispatch guard starts before the send. Pi can emit `agent_start` during the send. A parent start or settlement clears the guard. If neither event arrives, the guard expires after five seconds. If `pi.sendMessage` or `ctx.isIdle()` throws synchronously (for example, on an invalidated runtime), the extension discards the outbox and stops its timers. Asynchronous failures inside `pi.sendMessage` go to Pi's extension error channel and are not visible to the extension; the sent batch is not retried, and the guard expires after five seconds so later completions can flush. Shutdown also discards the outbox and stops both timers. An empty outbox needs no timer.
+
+A single-item message keeps the 0.2.0 text and detail fields. Each new message has `details.items` and a delivery time. A combined message names each teammate on a separate line. The renderer also accepts legacy details. It reduces whitespace in names and previews to single spaces and limits each preview to 200 characters.
+
+The notification tells the parent to call `team_result` for each teammate it names. The extension does not send full deliverables into the conversation automatically.
 
 ## 8. Tools
 
@@ -341,7 +342,7 @@ Param: `teammate: string` (required, explicit). Cases:
 - Running: the tool returns {state: "running", currentTool, lastEventAgeMs} and the text "still working".
 - Failed, without result: the tool returns the last activity and the error reason.
 
-The pull does not destroy data. Reads are repeatable. The next task replaces the stored result.
+A successful pull removes the pending notification for that teammate and that deliverable. It does not remove the result data. Reads are repeatable. The next task replaces the stored result.
 
 ### 8.4 team_steer: steer, correct, or give a new task
 
@@ -349,7 +350,7 @@ Params: `teammate: string`, `message: string`, `mode?: "interrupt" | "queue"` (d
 
 | Teammate state | Behavior |
 |---|---|
-| `idle` | `prompt()` sends a new task. The extension resets the delivered flag. The state changes to running. |
+| `idle` | The extension clears the stored result and resets the delivered flag before it calls `prompt()`. This invalidates the pending completion, even if Pi returns `"handled"`. If Pi returns `"started"`, the state changes to running. |
 | `running` + interrupt | `steer()` interrupts the current turn. The teammate processes the message immediately. |
 | `running` + queue | `followUp()` queues the message. The teammate processes it after the current turn. |
 | `starting` | The tool returns an explicit error: "The teammate is starting. Call team_status, then retry." |
@@ -359,7 +360,7 @@ One tool covers both cases: steer prompts during a task, and new tasks for an id
 
 ### 8.5 team_stop: stop a teammate
 
-Params: `teammate?: string`, `all?: boolean`. One of the two is required. A live non-failed child gets a final cost-statistics request with a one-second limit before `client.stop()`. Accounting failure does not prevent termination. The client sends SIGTERM, then SIGKILL after an internal 1-second wait. The extension does not send signals itself. The process handle is private. With `all: true`, the tool stops all teammates in parallel (`Promise.all`). Reason: one stop call can take up to 1 second, and sequential stops are too slow for 8 teammates. The operation is idempotent. The tool removes the registry entries. This also clears failed entries. The status line refreshes. If the teammate was running, the result text notes that no deliverable will exist.
+Params: `teammate?: string`, `all?: boolean`. One of the two is required. The tool removes each selected teammate's pending notification before it waits for cost statistics or a process stop. A live non-failed child gets a final cost-statistics request with a one-second limit before `client.stop()`. Accounting failure does not prevent termination. The client sends SIGTERM, then SIGKILL after an internal 1-second wait. The extension does not send signals itself. The process handle is private. With `all: true`, the tool stops all teammates in parallel (`Promise.all`). Reason: one stop call can take up to 1 second, and sequential stops are too slow for 8 teammates. The operation is idempotent. The tool removes the registry entries. This also clears failed entries. The status line refreshes. If the teammate was running, the result text notes that no deliverable will exist.
 
 ## 9. Status line
 
@@ -391,7 +392,8 @@ The extension guards `ctx.mode === "tui"` around setStatus and notify calls. All
   - Restore teammate entries as frozen stubs. Keep the task, deliverables, and cost. `team_result` can still read delivered data. Each restored running or starting entry becomes failed. Persist processed states only if changed.
   - The failure note names the reason from the `session_start` event. The notes are: "parent session restarted" (startup), "parent session reloaded" (reload), "parent session resumed" (resume), "forked session" (fork). A new session has no entries and starts at zero. A fork inherits the latest snapshot on the copied path, if one exists.
   - A frozen stub has no live client. `team_result` reads the stored deliverable. `team_stop` removes the stub. `team_steer` returns an explicit error for a stub.
-- `session_shutdown`: close ordinary callbacks and queued persistence first, then stop all teammates in parallel. Preserve the entries until final accounting completes. Append one changed full snapshot with cost and pre-stop metadata before clearing memory, never a post-clear empty snapshot. An unchanged or pristine session needs no write. Clear the health probe and status line. Concurrent shutdown calls share cleanup. Pi invalidates the old runtime afterward; late callbacks must not touch it. The factory starts no processes or timers.
+  - The extension does not restore pending notifications. The outbox belongs to one live session runtime.
+- `session_shutdown`: close ordinary callbacks and queued persistence. Stop the health probe and discard the outbox before waiting for any child. Stop all teammates in parallel. Preserve the entries until final accounting completes. Append one changed full snapshot with cost and pre-stop metadata before clearing memory, never a post-clear empty snapshot. An unchanged or pristine session needs no write. Clear the health probe and status line. Concurrent shutdown calls share cleanup. Pi invalidates the old runtime afterward; late callbacks must not touch it. The factory starts no processes or timers.
 - `counts()`: {running (starting + running), idle, failed}. The registry is the only data source for the status line counts.
 
 ## 11. Recursion prevention
@@ -411,7 +413,8 @@ v1 does not permit teammates that start teammates.
 - Profile files for reusable teammate roles. The user chose inline personas.
 - A `/team` dashboard command for the human user.
 - Model fallover chains and per-provider token budgets.
-- Automatic delivery of the full deliverable into the parent conversation. The notify-and-pull mode replaces it.
+- Automatic delivery of the full deliverable into the parent conversation. Use `team_result` to read it.
+- Delivery of pending notifications across parent restarts or session changes. Stored results remain available after restore.
 
 ## 13. Assumptions from earlier projects
 
@@ -432,31 +435,34 @@ pi-team/
   DESIGN.md
   src/
     index.ts            # factory: guard, config load, tool registrations,
-                        #   parent busy state, session_start restore, session_shutdown
-    types.ts            # TeamMateState, Deliverable, ActivityEvent, PiTeamConfig, RegistrySnapshot
+                        #   parent activity, lifecycle events, notification renderer
+    types.ts            # teammate state, deliverable, registry, and notification types
     config.ts           # settings.json "piTeam" block, global + project merge (auto-title pattern)
     child-args.ts       # build RpcClientOptions: flags, persona tmp file, model and thinking resolution,
                         #   childExtensions detection, autonomy instruction composition
     process.ts          # TeamMateProcess: RpcClient wrapper, event buffer, state machine,
                         #   deliverable capture, steer/prompt/stop operations (client injected for tests)
     registry.ts         # TeamRegistry: map, counts, appendEntry persistence, restore, stopAll
-    notify.ts           # completion sequence: dedupe, sendMessage, renderer registration, ui.notify
+    notify.ts           # completion capture, outbox, idle checks, and notification format
     statusline.ts       # formatStatusLine(counts, totalCost, fg) + setStatus glue
     tools.ts            # team_spawn / team_status / team_result / team_steer / team_stop
     report-result.ts    # companion extension loaded into children (§4.1)
   test/                 # vitest
+    session-integration.test.ts  # real AgentSession with fauxProvider
 ```
 
 Test plan (TDD, vitest, same stack as pi-bg-tasks):
 
 - Unit tests, pure functions: formatStatusLine matrix (all count combinations, zero-segment rules, failed-only-when-nonzero), registry counts, state transitions (idle to running on a new task, failed on termination), deliverable capture from synthetic event streams, name generation, duplicate name rejection, duplicate notification prevention.
 - Unit tests with a fake client: TeamMateProcess uses a scripted fake client (interface injection). Tests: report, then idle, then notification. No-report fallback. Steer decision table (idle: prompt; running: steer; running: followUp; starting: error; failed: error). Disposition checks (prompt returns "started"; steer and followUp return "queued"; "handled" returns an error). An `agent_end` event with `willRetry: true` keeps the state running. A `queue_update` with empty arrays arrives after the last queued followUp is consumed, and the state changes to idle. Two consecutive probe failures (or a probe process exit error) call `client.stop()`, and the listener ignores later events from the failed teammate. A first prompt with the disposition "handled" stops the child and removes the registry entry.
-- Factory smoke tests: import and factory start create no process. PI_TEAMMATE=1 disables the extension. The factory creates no timer. session_shutdown is idempotent and stops all fake teammates.
-- End-to-end test, manual, in a live pi session: start a slow task; the status line shows "🤖 1 running · $0.000". Call team_status during the task; it shows the current tool. Steer during the task. The notification arrives while the parent is idle. Pull the deliverable with team_result. Give a new task to the idle teammate; the teammate keeps its context. Stop all teammates; a positive total remains as a cost-only line. Reload/resume and verify the recorded total. Stop the parent; no orphan processes remain. Start several teammates at the same time and verify the notifications: the extension uses triggerTurn with deliverAs "followUp" while the parent is idle. Steer a running teammate, then let its turn end without report_result. The fallback notification fires. This is the intended behavior.
+- Outbox tests with simulated timers: check the deferred send, combined messages, dispatch guard, stale contexts, and timer cleanup. Check removal on task change, stop, or result pull. Check the single-item, combined, and legacy display formats.
+- Factory and tool tests: the factory creates no process or timer. `PI_TEAMMATE=1` disables the extension. Check the lifecycle rechecks, removal before stop, and repeatable reads. Shutdown stops all teammates and cancels the timers.
+- Session integration tests: use a real `AgentSession` with `fauxProvider`. Verify automatic turns without user input, combined delivery, Esc, teardown, manual compaction, tree navigation, cancellation, shutdown, and result pull before delivery.
+- Manual end-to-end test: use a live Pi session and a live model. Follow the checklist in `README.md`.
 
 ## 15. Verified APIs (pi 1.0.0)
 
-All items below were checked against the installed distribution.
+The items below apply to the installed Pi 1.0.0 distribution. The session integration tests use that version. The notification API and lifecycle behavior were also checked in the Pi 1.7.0 distribution source.
 
 - `RpcClient` is exported from `@earendil-works/pi-coding-agent`. `RpcClientOptions`: {cliPath?, cwd?, env?, provider?, model?, args?}. The constructor spawns `node [cliPath, --mode rpc, ...]`. Methods used: start, stop, onEvent, prompt, steer, followUp, getState, getSessionStats, getLastAssistantText, waitForIdle, setModel, setThinkingLevel. Internals (verified): `start()` throws after a 100-millisecond check when the child exits early; `stop()` sends SIGTERM, then SIGKILL after an internal 1-second wait, and clears the request map without rejection of pending calls; `send()` rejects after a fixed 30-second request timeout, and rejects immediately after a child process exit.
 - Child event stream (verified): `agent_end` carries {messages, willRetry}; `agent_settled` fires only after the post-run loop drains the queue and the retries (source: `_runAgentPrompt`); `queue_update` carries {steering, followUp} string arrays and fires when the child consumes a followUp message (source: `_emitQueueUpdate`); `message_update` carries cumulative usage. `waitForIdle()` resolves on `agent_settled`.
@@ -464,13 +470,15 @@ All items below were checked against the installed distribution.
 - `--tools` is a true allowlist. The child activates a named tool even when the tool is inactive by default. The child removes default tools that are not named. The child ignores a name that it does not know. Source: `dist/core/agent-session.js`.
 - CLI: `--no-session`; `--no-extensions` ("explicit -e paths still work"); `--no-skills`; `--no-prompt-templates`; `--no-context-files`; `--tools`; `--append-system-prompt` (text or file, repeatable); `--thinking`.
 - `AgentToolResult.terminate: true` ends the turn. Pattern: `examples/extensions/structured-output.ts`. ToolDefinition supports promptSnippet, promptGuidelines, executionMode ("sequential" | "parallel"), outputSchema and structuredContent.
-- `pi.sendMessage` takes {customType, content, display, details} and options {triggerTurn, deliverAs: "steer" | "followUp" | "nextTurn"}. `pi.registerMessageRenderer(customType, renderer)`. `pi.appendEntry(customType, data)`. Custom entries do not go to the LLM. `pi.getThinkingLevel()`. Extension events: session_start (with reason and previousSessionFile), session_shutdown, agent_start, agent_end, agent_settled (verified `on()` overloads). The parent `agent_end` event carries no retry flag. `agent_settled` is the idle signal.
-- Extension context (verified): `ctx.model`, `ctx.thinkingLevel`, `ctx.sessionManager` (ReadonlySessionManager, with `getEntries()`), `ctx.mode`, `ctx.ui.setStatus(key, text | undefined)`, `ctx.ui.notify(message, type)`.
+- `pi.sendMessage` takes {customType, content, display, details} and options {triggerTurn, deliverAs: "steer" | "followUp" | "nextTurn"}. `pi.registerMessageRenderer(customType, renderer)`. `pi.appendEntry(customType, data)`. Custom entries do not go to the LLM. `pi.getThinkingLevel()`. The parent `agent_end` event carries no retry flag. The outbox uses `agent_start`, `agent_settled`, `session_start`, `session_compact`, `session_compact_failed`, `session_tree`, and `session_shutdown`.
+- Extension context (verified): `ctx.model`, `ctx.thinkingLevel`, `ctx.sessionManager` (ReadonlySessionManager, with `getEntries()`), `ctx.mode`, `ctx.ui.setStatus(key, text | undefined)`, `ctx.ui.notify(message, type)`. `ctx.isIdle()` is false during a run, manual compaction, or tree navigation.
 - The official example `examples/extensions/subagent` is present. `Type` comes from `"typebox"`.
 
 ## 16. Completion criteria
 
 1. All tests pass. `tsc --noEmit` reports no errors.
-2. The manual end-to-end checklist (§14) passes in a live pi session with a live model.
-3. The status line appears on the first spawn, updates on state/cost changes, and retains a positive total after the last teammate stops. Reload/resume restores recorded cost.
-4. A parent restart leaves no orphan processes.
+2. One notification starts a turn for the pending completions when the parent becomes idle. No user input is necessary. The next user prompt receives no duplicate notification.
+3. Esc resolves before the notification turn starts. Compaction and tree navigation finish before the send. Shutdown does not start a notification turn.
+4. The manual end-to-end checklist (§14) passes in a live Pi session with a live model.
+5. The status line appears on the first spawn, updates on state and cost changes, and retains a positive total after the last teammate stops. Reload or resume restores the recorded cost.
+6. A parent restart leaves no orphan processes.

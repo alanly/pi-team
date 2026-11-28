@@ -23,7 +23,7 @@ import {
 import { Text } from "@earendil-works/pi-tui";
 import { resolveChildExtensions, resolveCliPath, resolveReportResultPath } from "./child-args.ts";
 import { loadConfig } from "./config.ts";
-import { ParentActivity, TeamNotify } from "./notify.ts";
+import { formatNotifyDisplay, ParentActivity, TeamNotify } from "./notify.ts";
 import { LivenessPoller } from "./process.ts";
 import { TeamRegistry } from "./registry.ts";
 import { StatusLine, STATUS_KEY } from "./statusline.ts";
@@ -34,14 +34,8 @@ import {
 	type PiTeamConfig,
 	type RegistrySnapshot,
 	type RpcClientLike,
+	type TeamNotifyDetails,
 } from "./types.ts";
-
-interface TeamNotifyDetails {
-	teammate: string;
-	status?: string;
-	summaryPreview?: string;
-	deliveredAt: number;
-}
 
 /** Overrides for tests. Production uses the defaults. */
 export interface TeamExtensionOverrides {
@@ -148,20 +142,8 @@ export function createTeamExtension(pi: ExtensionAPI, overrides: TeamExtensionOv
 
 	registerTools(pi, tools);
 
-	// Compact renderer for the completion notification.
-	pi.registerMessageRenderer<TeamNotifyDetails>(CT_TEAM_NOTIFY, (message, _options, theme) => {
-		const details = (message.details ?? {}) as TeamNotifyDetails;
-		const name = theme.fg("accent", details.teammate ?? "teammate");
-		const status = details.status
-			? " " +
-				theme.fg(
-					details.status === "success" ? "success" : details.status === "failure" ? "error" : "warning",
-					`(${details.status})`,
-				)
-			: "";
-		const preview = details.summaryPreview ? theme.fg("dim", ` ${details.summaryPreview}`) : "";
-		return new Text(`🔔 team ${name}${status}${preview}`, 0, 0);
-	});
+	pi.registerMessageRenderer<TeamNotifyDetails>(CT_TEAM_NOTIFY, (message, _options, theme) =>
+		new Text(formatNotifyDisplay(message.details, (color, text) => theme.fg(color, text)), 0, 0));
 
 	let shutdownPromise: Promise<void> | undefined;
 
@@ -175,19 +157,34 @@ export function createTeamExtension(pi: ExtensionAPI, overrides: TeamExtensionOv
 		}
 		statusline.refresh();
 		poller.ensureRunning();
+		notify.scheduleRecheck();
 	});
 
 	pi.on("agent_start", async () => {
-		if (!registry.closed) activity.markBusy();
+		if (registry.closed) return;
+		activity.markBusy();
+		notify.onRunStart();
 	});
 	pi.on("agent_settled", async () => {
-		if (!registry.closed) activity.markIdle();
+		if (registry.closed) return;
+		activity.markIdle();
+		notify.onSettled();
+	});
+	pi.on("session_compact", async (event) => {
+		if (!registry.closed && event.reason === "manual") notify.scheduleRecheck();
+	});
+	pi.on("session_compact_failed", async (event) => {
+		if (!registry.closed && event.reason === "manual") notify.scheduleRecheck();
+	});
+	pi.on("session_tree", async () => {
+		if (!registry.closed) notify.scheduleRecheck();
 	});
 
 	pi.on("session_shutdown", (_event, ctx) => {
 		if (shutdownPromise) return shutdownPromise;
 		registry.close();
 		poller.stop();
+		notify.dispose();
 		const mates = registry.all();
 		shutdownPromise = (async () => {
 			try {
