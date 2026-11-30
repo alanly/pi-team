@@ -15,6 +15,21 @@ export type TeamMateState = "starting" | "running" | "idle" | "failed";
 
 export type ReportStatus = "success" | "failure" | "blocked";
 
+export interface TeamNotifyItem {
+	readonly teammate: string;
+	readonly status?: ReportStatus;
+	readonly summaryPreview: string;
+	readonly completedAt: number;
+}
+
+export interface TeamNotifyDetails {
+	teammate?: string;
+	status?: string;
+	summaryPreview?: string;
+	deliveredAt: number;
+	items?: TeamNotifyItem[];
+}
+
 /** The result data a teammate reports at the end of a task. */
 export interface Deliverable {
 	/** True when the teammate called report_result. */

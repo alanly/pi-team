@@ -268,6 +268,7 @@ export class TeamTools {
 				isError: mate.state === "failed",
 			};
 		}
+		this.deps.notify.acknowledge(mate, deliverable);
 		const data = deliverable.data;
 		const structuredContent: Record<string, unknown> = {
 			name: mate.name,
@@ -401,6 +402,7 @@ export class TeamTools {
 	}
 
 	private async stopOne(mate: TeamMateProcess): Promise<void> {
+		this.deps.notify.drop(mate);
 		await mate.stop();
 		if (mate.personaFile) await this.deps.removePersona(mate.personaFile).catch(() => undefined);
 	}
@@ -462,7 +464,7 @@ export function registerTools(pi: ExtensionAPI, tools: TeamTools): void {
 		promptGuidelines: [
 			"After team_spawn, end your turn and do not wait. The teammate works in the background.",
 			"Do not poll team_status or team_result in a loop to wait for a teammate to finish.",
-			"A team-notify message starts your next turn when a teammate reports. Then call team_result to pull the deliverable.",
+			"A team-notify message starts your next turn when one or more teammates report. Then call team_result for each teammate it names.",
 		],
 		executionMode: "sequential",
 		parameters: Type.Object({

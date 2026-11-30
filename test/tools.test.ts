@@ -1,7 +1,7 @@
 import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { afterAll, describe, expect, it, vi } from "vitest";
+import { afterAll, afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { RpcClientOptions } from "@earendil-works/pi-coding-agent";
 import { DEFAULT_CONFIG } from "../src/config.ts";
 import { ParentActivity, TeamNotify } from "../src/notify.ts";
@@ -10,7 +10,7 @@ import { TeamRegistry } from "../src/registry.ts";
 import { StatusLine } from "../src/statusline.ts";
 import { TeamTools } from "../src/tools.ts";
 import type { PiTeamConfig } from "../src/types.ts";
-import { FakeClient, mockContext, mockPi } from "./fakes.ts";
+import { deferred, FakeClient, mockContext, mockPi, notifyMessages } from "./fakes.ts";
 
 const tempDirs: string[] = [];
 async function writeExtensionFile(): Promise<string> {
@@ -51,7 +51,7 @@ function setup(client: FakeClient = new FakeClient(), config: PiTeamConfig = { .
 	});
 	const { ctx, statuses } = mockContext();
 	registry.captureContext(ctx);
-	return { tools, registry, pi, calls, ctx, statuses, client, seen, config, onRegistryChange };
+	return { tools, registry, pi, calls, ctx, statuses, client, seen, config, onRegistryChange, activity, notify };
 }
 
 describe("team_spawn", () => {
@@ -229,6 +229,79 @@ describe("team_stop", () => {
 	it("errors for an unknown name", async () => {
 		const { tools } = setup();
 		expect((await tools.stop({ teammate: "nope" })).isError).toBe(true);
+	});
+});
+
+describe("notification outbox tools", () => {
+	beforeEach(() => vi.useFakeTimers());
+	afterEach(() => vi.useRealTimers());
+
+	async function busyCompletion() {
+		const h = setup();
+		h.activity.markBusy();
+		await h.tools.spawn({ name: "alpha", task: "first" }, h.ctx);
+		h.client.emit({ type: "agent_start" });
+		h.client.emit({ type: "tool_execution_start", toolName: "report_result", args: { status: "success", summary: "done" } });
+		h.client.emit({ type: "agent_settled" });
+		return h;
+	}
+
+	it("holds a completed tool task until the parent settles", async () => {
+		const h = await busyCompletion();
+		vi.advanceTimersByTime(0);
+		expect(notifyMessages(h.calls)).toEqual([]);
+		h.activity.markIdle();
+		h.notify.onSettled();
+		vi.advanceTimersByTime(0);
+		expect(notifyMessages(h.calls)).toHaveLength(1);
+	});
+
+	it.each(["one", "all"] as const)("drops %s pending completion(s) before waiting for stats and stop", async (mode) => {
+		const h = await busyCompletion();
+		if (mode === "all") {
+			const mate = new TeamMateProcess({ name: "beta", task: "next", state: "idle" });
+			h.registry.add(mate);
+			h.notify.deliver(mate);
+		}
+		const stats = deferred<unknown>();
+		const stopped = deferred<void>();
+		h.client.statsResponse = stats.promise;
+		h.client.stopResponse = stopped.promise;
+		const startStats = vi.spyOn(h.client, "getSessionStats");
+		const startStop = vi.spyOn(h.client, "stop");
+		const drop = vi.spyOn(h.notify, "drop");
+		expect(h.notify.pendingCount).toBe(mode === "all" ? 2 : 1);
+		const stopping = h.tools.stop(mode === "all" ? { all: true } : { teammate: "alpha" });
+		try {
+			expect(h.notify.pendingCount).toBe(0);
+			expect(drop.mock.invocationCallOrder[0]).toBeLessThan(startStats.mock.invocationCallOrder[0]!);
+			expect(startStop).not.toHaveBeenCalled();
+			h.activity.markIdle();
+			h.notify.onSettled();
+			vi.advanceTimersByTime(0);
+			expect(notifyMessages(h.calls)).toEqual([]);
+		} finally {
+			stats.resolve({});
+			stopped.resolve();
+			await stopping;
+		}
+		expect(startStop).toHaveBeenCalledOnce();
+	});
+
+	it("acknowledges a result on pull but keeps reads repeatable", async () => {
+		const h = await busyCompletion();
+		const mate = h.registry.get("alpha")!;
+		const acknowledge = vi.spyOn(h.notify, "acknowledge");
+		expect(h.notify.pendingCount).toBe(1);
+		const first = await h.tools.result({ teammate: "alpha" });
+		expect(first.structuredContent).toMatchObject({ resultReady: true, summary: "done" });
+		expect(acknowledge).toHaveBeenCalledWith(mate, mate.result());
+		expect(h.notify.pendingCount).toBe(0);
+		h.activity.markIdle();
+		h.notify.onSettled();
+		vi.advanceTimersByTime(1_000);
+		expect(notifyMessages(h.calls)).toEqual([]);
+		expect(await h.tools.result({ teammate: "alpha" })).toEqual(first);
 	});
 });
 
