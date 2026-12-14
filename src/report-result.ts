@@ -18,9 +18,11 @@ const reportResultTool = defineTool({
 	promptSnippet: "Report the task outcome and end the turn",
 	promptGuidelines: [
 		"Call report_result when the task is complete. It is your last action.",
-		"Give the status: success, failure, or blocked. A blocked status means that a decision or an external input is necessary.",
-		"Write a concise summary for your coordinator and note your assumptions.",
-		"Add optional structured data and optional artifact paths.",
+		"Set report_result status to success, failure, or blocked. Use blocked when you need a decision or external input.",
+		"Aim for fewer than 500 words in report_result unless a comprehensive inventory or analysis was explicitly requested.",
+		"In report_result, summarize findings and supporting evidence. Note assumptions, uncertainties, and open questions.",
+		"Cite relevant file paths and line numbers in report_result. Reference large files, logs, and query results instead of copying them.",
+		"Use report_result data and artifact paths for supporting detail without repeating the summary.",
 	],
 	parameters: Type.Object({
 		status: Type.Union([Type.Literal("success"), Type.Literal("failure"), Type.Literal("blocked")], {

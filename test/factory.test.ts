@@ -7,6 +7,7 @@ vi.mock("node:child_process", () => ({ spawn: spawnMock }));
 
 import { createTeamExtension, readLatestSnapshot, restoreNote } from "../src/index.ts";
 import { TeamMateProcess } from "../src/process.ts";
+import registerReportResult from "../src/report-result.ts";
 import { CT_TEAM_REGISTRY } from "../src/types.ts";
 import { deferred, FakeClient, mockContext, mockIdleContext, mockPi, notifyMessages } from "./fakes.ts";
 
@@ -22,6 +23,16 @@ afterEach(() => {
 	delete process.env.PI_TEAMMATE;
 	vi.clearAllMocks();
 	vi.useRealTimers();
+});
+
+describe("report_result", () => {
+	it("gives teammates a default report budget and an exception for detailed requests", () => {
+		const { pi, calls } = mockPi();
+		registerReportResult(pi);
+		const rules = calls.tools.find((tool) => tool.name === "report_result")?.promptGuidelines ?? [];
+		expect(rules).toContainEqual(expect.stringMatching(/500 words.*unless.*requested/i));
+		expect(rules.every((rule) => rule.includes("report_result"))).toBe(true);
+	});
 });
 
 describe("factory smoke test", () => {
